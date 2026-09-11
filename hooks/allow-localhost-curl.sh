@@ -31,8 +31,15 @@ printf '%s' "$cmd" | grep -Eq '(^|[;&|(]|(^|[[:space:]])(do|then|else|if|elif|wh
 emit() { printf '%s' "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$1\",\"permissionDecisionReason\":\"$2\"}}"; exit 0; }
 ASK="curl/wget is not a clean localhost-only probe (non-localhost host, file write, non-read-only companion, or dangerous command) - confirm before running."
 
-noq=$(printf '%s' "$cmd"  | sed -E "s/'[^']*'//g; s/\"[^\"]*\"//g")
-nosq=$(printf '%s' "$cmd" | sed -E "s/'[^']*'//g")
+# Quote stripping must span NEWLINES, because a quoted argument may be multi-line
+# (an inline node/awk script routinely is) and sed matches one line at a time. A
+# line-at-a-time strip leaves the script's own text in the skeleton, where `x=>x`
+# reads as a redirect and JS tokens read as programs — a false ask. Newlines are
+# swapped for \001 so one sed sees the whole command, then swapped back; a shell
+# newline still separates segments in the read loops below, exactly as before.
+strip() { printf '%s' "$cmd" | tr '\n' '\001' | sed -E "$1" | tr '\001' '\n'; }
+noq=$(strip "s/'[^']*'//g; s/\"[^\"]*\"//g")
+nosq=$(strip "s/'[^']*'//g")
 
 # (1) no backticks; every $(...) must be a curl/wget call (substitutions live in double quotes)
 printf '%s' "$nosq" | grep -q '`' && emit ask "$ASK"
@@ -179,7 +186,11 @@ done <<< "$segs"
 # check above cannot see. Scan every quoted string; over-bailing here only costs
 # a prompt, while under-bailing would grant a hidden write.
 if [ "$saw_sedawk" -eq 1 ]; then
-  scripts=$(printf '%s' "$cmd" | grep -oE "'[^']*'|\"[^\"]*\"")
+  # Extraction must span newlines for the same reason the strip above does: a
+  # multi-line quoted script would otherwise yield no complete span and slip the
+  # scan entirely. Internal newlines come back as SPACES, so each span stays one
+  # grep line and awk's own newline-as-separator reads as the whitespace it is.
+  scripts=$(printf '%s' "$cmd" | tr '\n' '\001' | grep -oE "'[^']*'|\"[^\"]*\"" | tr '\001' ' ')
   printf '%s' "$scripts" | grep -Eq 'system[[:space:]]*\(|getline|fflush[[:space:]]*\(|close[[:space:]]*\(|ENVIRON|/dev/std(in|out|err)|print[a-z]*[^;{}]*[>|]|>>|[[:space:]]\|[[:space:]]' && emit ask "$ASK"
   printf '%s' "$scripts" | grep -Eq '([;{}!$/0-9]|[[:space:]])[[:space:]]*[wWrR][[:space:]]+[^[:space:];]|([;{}!$/0-9]|[[:space:]])[[:space:]]*e([[:space:]]|$)|s/[^/]*/[^/]*/[a-zA-Z0-9]*[we]|s\|[^|]*\|[^|]*\|[a-zA-Z0-9]*[we]' && emit ask "$ASK"
 fi
