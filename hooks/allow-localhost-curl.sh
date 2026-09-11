@@ -120,6 +120,7 @@ printf '%s' "$sanitized" | grep -q '>' && emit ask "$ASK"
 roset=" bat base64 basename cat cd cksum column comm cmp cut date df diff dirname du echo egrep false fgrep file grep head hexdump jq ls md5sum nl od pbcopy printenv printf pwd readlink realpath rev rg seq sha256sum shasum sleep sort stat strings tac tail test [ [[ : tr tree true type uniq wc which xxd "
 safe="${roset}curl wget GITRO "
 saw_sedawk=0
+saw_node=0
 numvars=" "                          # names assigned a bare integer in THIS command
 while IFS= read -r seg; do
   seg=$(peel "$seg")
@@ -175,6 +176,17 @@ while IFS= read -r seg; do
       # ONLY the stdin JSON pretty-printer. Any other python invocation asks.
       printf '%s' "$seg" | grep -Eq '^python3?[[:space:]]+-m[[:space:]]+json\.tool([[:space:]]+--(indent|sort-keys|compact|no-ensure-ascii)([[:space:]]+[0-9]+)?)*[[:space:]]*$' || emit ask "$ASK"
       continue ;;
+    # `node -e '<script>'` is ALREADY covered by the user's Bash(node:*) allow
+    # rule; this hook is the only thing that asks, purely because the node sits in
+    # a curl pipeline. But a hook allow bypasses deny rules where a static allow
+    # does not, so the vouch must be stricter than Bash(node:*): only the inline
+    # -e/-p form, and only after the saw_node scan below clears the script. Script
+    # files, -r preload and -i cannot be vetted and keep asking.
+    node|nodejs)
+      printf '%s' "$seg" | grep -Eq '(^|[[:space:]])(-e|-p|--eval|--print)([[:space:]]|=|$)' || emit ask "$ASK"
+      printf '%s' "$seg" | grep -Eq '(^|[[:space:]])(-r|--require|-i|--interactive|--input-type|--eval-file|--experimental[A-Za-z-]*|--allow-[A-Za-z-]*|--permission|--import)([[:space:]]|=|$)' && emit ask "$ASK"
+      saw_node=1
+      continue ;;
   esac
   case "$safe" in
     *" $prog "*) ;;
@@ -193,6 +205,42 @@ if [ "$saw_sedawk" -eq 1 ]; then
   scripts=$(printf '%s' "$cmd" | tr '\n' '\001' | grep -oE "'[^']*'|\"[^\"]*\"" | tr '\001' ' ')
   printf '%s' "$scripts" | grep -Eq 'system[[:space:]]*\(|getline|fflush[[:space:]]*\(|close[[:space:]]*\(|ENVIRON|/dev/std(in|out|err)|print[a-z]*[^;{}]*[>|]|>>|[[:space:]]\|[[:space:]]' && emit ask "$ASK"
   printf '%s' "$scripts" | grep -Eq '([;{}!$/0-9]|[[:space:]])[[:space:]]*[wWrR][[:space:]]+[^[:space:];]|([;{}!$/0-9]|[[:space:]])[[:space:]]*e([[:space:]]|$)|s/[^/]*/[^/]*/[a-zA-Z0-9]*[we]|s\|[^|]*\|[^|]*\|[a-zA-Z0-9]*[we]' && emit ask "$ASK"
+fi
+
+# (4b) vet an inline node script. Scanned against the RAW command, because noq has
+# already discarded the quoted script — same precedent as allow-readonly-python.sh,
+# and over-matching an innocent string only costs a prompt. Two layers: `require`
+# is held to a literal read-only module whitelist (counted, so concatenated or
+# computed forms fail), and the globals that need no require at all (fetch, eval,
+# Function, constructor, process, globalThis) are refused outright. deny-secret-
+# access strips quoted scripts before its own scan, so the secret-path check that
+# hook would have done is repeated here.
+if [ "$saw_node" -eq 1 ]; then
+  # Flattened to one line so every pattern below can span the script's newlines;
+  # `eval\n(x)` and `require(\n"child_process")` must not read as harmless.
+  flat=$(printf '%s' "$cmd" | tr '\n' ' ')
+  printf '%s' "$flat" | grep -q '`' && emit ask "$ASK"   # template literals rebuild blocked names, and the section-1 check cannot see inside a quoted script
+  tot_req=$(printf '%s' "$flat" | grep -oE 'require[[:space:]]*\(' | wc -l | tr -d ' ')
+  # The optional backslash accepts the escaped form a double-quoted shell argument
+  # produces: node -e "...require(\"fs\")..." reaches this scan with the backslashes
+  # still attached, and must not read as a non-whitelisted module.
+  ok_req=$(printf '%s' "$flat" | grep -oE "require[[:space:]]*\([[:space:]]*\\\\?[\"'](fs|path|url|querystring|util|buffer|crypto|string_decoder|zlib)\\\\?[\"'][[:space:]]*\)" | wc -l | tr -d ' ')
+  [ "$tot_req" -ne "$ok_req" ] && emit ask "$ASK"
+  # exec / spawn / native / thread escapes
+  nd='child_process|execSync|execFileSync|spawnSync|worker_threads|cluster|inspector|dlopen|process\.binding|vm\.|node:'
+  # fs writers reachable through the whitelisted require("fs")
+  nd="$nd"'|writeFile|appendFile|createWriteStream|writeSync|writev|unlink|rmdir|rmSync|\.rm[[:space:]]*\(|mkdir|mkdtemp|rename|copyFile|cpSync|truncate|chmod|chown|symlink|linkSync|\.link[[:space:]]*\(|utimes|openSync|\.open[[:space:]]*\(|\.write[[:space:]]*\('
+  # network without a require: global fetch is the exfil channel that matters most
+  nd="$nd"'|fetch[[:space:]]*\(|XMLHttpRequest|WebSocket|navigator|Deno|Bun\.'
+  # dynamic evaluation and the classic constructor/prototype escapes
+  nd="$nd"'|eval[[:space:]]*\(|new[[:space:]]+Function|Function[[:space:]]*\(|constructor|__proto__|globalThis|global\[|Reflect|Proxy|WebAssembly|atob|import[[:space:]]*\(|require[[:space:]]*\.|module[[:space:]]*\.|exports'
+  # process.* at all: env is a secret channel, and exit/binding/dlopen live there.
+  # Whitespace-tolerant because `flat` has turned the script's newlines into spaces,
+  # so `process\n.cwd()` arrives here as `process .cwd()`.
+  nd="$nd"'|process[[:space:]]*[.[]'
+  printf '%s' "$flat" | grep -Eq "$nd" && emit ask "$ASK"
+  secret='(\.env([^[:alnum:].]|$)|\.env\.[A-Za-z0-9_.-]+|\.ssh([^[:alnum:].]|$)|\.aws([^[:alnum:].]|$)|\.gnupg([^[:alnum:].]|$)|\.azure([^[:alnum:].]|$)|\.kube([^[:alnum:].]|$)|\.config/gcloud|(^|/)secrets/|id_(rsa|dsa|ecdsa|ed25519)([^[:alnum:]]|$)|\.pem([^[:alnum:]]|$)|\.key([^[:alnum:]]|$)|\.p12([^[:alnum:]]|$)|\.pfx([^[:alnum:]]|$)|\.keystore([^[:alnum:]]|$)|\.netrc([^[:alnum:]]|$)|\.git-credentials|\.docker/config\.json|service-account[A-Za-z0-9_.-]*\.json|(^|[/[:space:]])credentials([[:space:];|&]|$)|\.secret([^[:alnum:]]|$))'
+  printf '%s' "$flat" | grep -Eq "$secret" && emit ask "$ASK"
 fi
 
 # (5) classify targets. Flag values are matched on the quote-stripped copy (noq)
