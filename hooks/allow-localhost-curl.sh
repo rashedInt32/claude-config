@@ -130,6 +130,18 @@ while IFS= read -r seg; do
     numvars="$numvars$nv "
     continue
   fi
+  # `NAME=$(curl ...)` captures a vetted read into a shell variable. Section 1 has
+  # already proved every substitution in this command is a curl/wget call, and the
+  # substitution's own pipeline companions arrive here as their own segments, so the
+  # only thing left to vet is the assignment target. Parens were stripped for
+  # splitting, so the substitution reads as `NAME=$curl ...` by this point.
+  cv=$(printf '%s' "$seg" | sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=\$(curl|wget)([[:space:]].*)?$/\1/p')
+  if [ -n "$cv" ]; then
+    case "$cv" in
+      PATH|IFS|ENV|BASH_ENV|CDPATH|GLOBIGNORE|PS4|PROMPT_COMMAND|HISTFILE|LD_*|DYLD_*|BASH_*|GIT_*) emit ask "$ASK" ;;
+    esac
+    continue
+  fi
   case "$prog" in
     *=*) emit ask "$ASK" ;;          # any other VAR=val prefix -> ask
   esac
