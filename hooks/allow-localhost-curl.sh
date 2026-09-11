@@ -79,11 +79,26 @@ done <<< "$segs"
 
 # (2b) curl file-writing flags that aren't /dev/null. The cluster check also
 # catches glued short forms (-sO, -sJ, -sT, -sK) that word-boundary regexes miss.
-printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])(-O|--remote-name|--remote-header-name|-J|--output-dir|-K|--config|-T|--upload-file|-D|--dump-header|--trace|--trace-ascii|--libcurl|--etag-save)([[:space:]]|=|$)' && emit ask "$ASK"
-printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])-[A-Za-z]*[OJKTD]' && emit ask "$ASK"
+printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])(-O|--remote-name|--remote-header-name|-J|--output-dir|-K|--config|-T|--upload-file|--trace|--trace-ascii|--libcurl|--etag-save)([[:space:]]|=|$)' && emit ask "$ASK"
+printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])-[A-Za-z]*[OJKT]' && emit ask "$ASK"
 for arg in $(printf '%s' "$cnoq" | grep -oE '(-o|--output)[[:space:]]+[^[:space:]]+' | sed -E 's/^(-o|--output)[[:space:]]+//'); do
   [ "$arg" != "/dev/null" ] && emit ask "$ASK"
 done
+# -D/--dump-header writes a file only when its target IS a file. `-` means stdout,
+# so `curl -D- -o /dev/null URL` (the standard header probe) is a read. The flag is
+# matched by value instead, glued or separated; any other target still asks. An
+# arg-taking short option consumes the rest of its cluster, so `-sD-` -> value `-`.
+dumps=$(printf '%s' "$cnoq" | grep -oE '(^|[[:space:]])(-[A-Za-z]*D|--dump-header)[[:space:]]*=?[[:space:]]*[^[:space:]]*')
+if [ -n "$dumps" ]; then
+  while IFS= read -r d; do
+    [ -z "$d" ] && continue
+    val=$(printf '%s' "$d" | sed -E 's/^[[:space:]]*(-[A-Za-z]*D|--dump-header)[[:space:]]*=?[[:space:]]*//')
+    case "$val" in
+      -|/dev/null) ;;
+      *) emit ask "$ASK" ;;
+    esac
+  done <<< "$dumps"
+fi
 # wget writes files by default; only an explicit -O /dev/null probe is a read.
 if printf '%s' "$cmd" | grep -Eq '(^|[;&|(]|(^|[[:space:]])(do|then|else|if|elif|while|until)[[:space:]])[[:space:]]*wget([[:space:]]|$)'; then
   printf '%s' "$noq" | grep -Eq '(^|[[:space:]])(-[A-Za-z]*O|--output-document)[[:space:]]*=?[[:space:]]*/dev/null([[:space:]]|$)' || emit ask "$ASK"
