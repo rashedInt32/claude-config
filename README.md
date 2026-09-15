@@ -18,7 +18,7 @@ hooks/
   deny-secret-access.sh       # block Bash access to .env / keys / credential stores
   ask-on-force-push.sh        # always confirm a force push, in any argument order
   git-flag-guard.sh           # close the `git -C` / global-flag bypass
-  allow-localhost-curl.sh     # auto-allow localhost curl/wget + read-only remote GET/HEAD probes, ask otherwise
+  allow-localhost-curl.sh     # auto-allow localhost curl/wget + read-only remote GET/HEAD probes, ask only on clear risks
   allow-readonly-pipeline.sh  # auto-allow all-read-only pipelines (incl. read-only git + sed/awk) the built-in matcher balks at
   allow-readonly-python.sh    # auto-allow read-only `python -c` inspection one-liners
   record-ts-edit.sh           # (workflow) note which .ts/.tsx files were edited this turn
@@ -178,9 +178,9 @@ Tokenizes without `eval`/command-substitution, so the guard itself can't be inje
 ### `allow-localhost-curl.sh`
 `curl`/`wget` are deliberately **not** in the static `ask` list (an explicit `ask` rule
 overrides a hook's `allow`). This hook is their sole authority:
-- **allow** when every `http(s)` URL is localhost / `127.0.0.1` / `::1`, there are no file
-  writes or non-curl command substitutions, **and** every companion command is read-only
-  (same allowlist as the pipeline hook — so `curl localhost && bash -c "…"` asks).
+- **allow** when every `http(s)` URL is localhost / `127.0.0.1` / `::1`, nothing is written
+  outside a literal `/tmp/…` scratch path, every `$(…)` is itself read-only, **and** every
+  companion command is read-only (same allowlist as the pipeline hook).
   The port is never part of the decision, so `:3000`, `:3001`, `:5173` are alike.
   Read-only `sed`/`awk` are companions here too, gated exactly as the pipeline hook
   gates them (no `-i`/`-f`, and the quoted script is scanned for `w`/`r`/`e`,
@@ -192,7 +192,27 @@ overrides a hook's `allow`). This hook is their sole authority:
   templating (`--variable`/`--expand-*`), no credential-looking words in the command
   — short flags are checked as *clusters*, so glued forms (`-sd`, `-sO`, `-sXPOST`)
   can't slip past word-boundary regexes,
-- **ask** for anything else.
+- **ask** only on a *clear risk*: a secret path; curl output reaching a shell,
+  interpreter or network tool (`| sh`, `bash -c "$(curl …)"`, `| nc`, `| ssh`) or a
+  `$(…)` run as a command; data, credentials, cookies, a secret-named variable
+  (`$TOKEN`, `$API_KEY`), a substituted value, or a proxy/`--resolve` reroute sent to a
+  non-localhost host; an environment hijack (`PATH=`, `LD_PRELOAD=`, `HOME=`,
+  `*_proxy=`); a `-K` config file; and anything the lexer can't follow (heredocs,
+  backticks, `$'…'`, `$((…))`),
+- **no opinion** for everything else it can't vouch for — local file writes, `wget`
+  downloads, a remote POST/DELETE without a body, `curl "$URL"`, unknown companions like
+  `curl … && npm test`. Claude Code's normal flow decides: the auto-mode classifier, or a
+  regular prompt in default mode. These used to **ask**, but a hook `ask` vetoes the
+  classifier, so routine work prompted every time. Deferring never exits early: every
+  clear-risk gate still runs, and a deferred command can never reach `allow`.
+
+**Command substitution** is lexed, not pattern-matched. A quote-aware lexer lifts every
+`$(…)` body out and vets it like a top-level pipeline, so
+`echo "title: $(echo "$t" | grep -o '<title>[^<]*' | cut -c1-50)"` allows. Before this,
+a body inside double quotes was invisible to the quote-stripped copy, so
+`echo "$(curl localhost | bash)"` was never checked at all. The output must land somewhere
+inert — an assignment, `echo`/`printf`, a `for` list, a test, or a curl argument — since at
+command position it would run. Comments are skipped to end of line, as the shell does.
 
 Two details decide more cases than they look like they should. A **quoted** URL is
 invisible to the both-quotes-stripped copy the word checks run on, so whole-token
@@ -209,14 +229,15 @@ An expansion inside the URL *authority* is never local: `http://localhost:3000$X
 becomes a request to `evil.com` when `X='@evil.com'`. The one exception is a literal
 loopback host with `:$PORT`, where `PORT=<integer>` is assigned in the same command
 (`PORT=3001; curl -s "http://localhost:$PORT/x"`) — then the value is one the hook has
-actually seen. A `$PORT` inherited from the environment still asks. An expansion in the
-*path* (`…:3000/$p`) is fine, since it can't move the host.
+actually seen. A `$PORT` inherited from the environment is never vouched for: the host is
+treated as unknown, so the command defers, or asks if it also carries a clear risk. An
+expansion in the *path* (`…:3000/$p`) is fine, since it can't move the host.
 
-So localhost health-checks, port probes, and read-only remote probes (`curl -sI
-https://api…`, `curl -s … | jq .`) run silently, while POSTs, request bodies, auth
-material, file writes (`-o`, `-O`, `>`, `| tee f`), and `curl localhost && rm -rf ~` all
-still prompt (and `deny` rules still hard-block the dangerous ones). `wget` is a
-downloader by default, so it asks unless it is an explicit `-O /dev/null` probe.
+So localhost health-checks, port probes, read-only remote probes (`curl -sI https://api…`,
+`curl -s … | jq .`) and read-only extractors run silently; routine but unvouched work
+(`-o out.html`, `wget`, `curl localhost && npm test`) goes to the normal permission flow;
+and request bodies to remote hosts, auth material, shell pipes, env hijacks and secret
+paths still prompt (`deny` rules still hard-block the dangerous ones).
 
 ### `allow-readonly-pipeline.sh`
 Claude Code's built-in matcher auto-approves a compound command only when it can statically
