@@ -312,6 +312,7 @@ roset=" bat base64 basename cat cd cksum column comm cmp cut date df diff dirnam
 safe="${roset}curl wget GITRO "
 saw_sedawk=0
 saw_node=0
+saw_python=0
 numvars=" "                          # names assigned a bare integer in THIS command
 while IFS= read -r seg; do
   seg=$(peel "$seg")
@@ -373,9 +374,17 @@ while IFS= read -r seg; do
     xmllint|tidy)
       printf '%s' "$seg" | grep -Eq '(^|[[:space:]])(-o|--output)([[:space:]]|=|$)' && soft
       continue ;;
-    python|python3)
-      # ONLY the stdin JSON pretty-printer. Any other python invocation asks.
-      printf '%s' "$seg" | grep -Eq '^python3?[[:space:]]+-m[[:space:]]+json\.tool([[:space:]]+--(indent|sort-keys|compact|no-ensure-ascii)([[:space:]]+[0-9]+)?)*[[:space:]]*$' || emit ask "$ASK_EXEC"
+    python|python2|python3|python[0-9].[0-9]|python[0-9].[0-9][0-9])
+      # The stdin JSON pretty-printer is vouched on its own, flags and all.
+      printf '%s' "$seg" | grep -Eq '^python[0-9.]*[[:space:]]+-m[[:space:]]+json\.tool([[:space:]]+--(indent|sort-keys|compact|no-ensure-ascii)([[:space:]]+[0-9]+)?)*[[:space:]]*$' && continue
+      # Otherwise ONLY the inline `-c <script>` form, and only once the 4c scan
+      # clears the script. Same precedent as node -e above: allow-readonly-python.sh
+      # already vouches this exact shape standalone, but it bails on any pipeline,
+      # so reading a localhost response through python could only ever ask. A
+      # script file, -m, -i or bare `-` cannot be vetted and keeps asking.
+      printf '%s' "$seg" | grep -Eq '(^|[[:space:]])-[A-Za-z]*c([[:space:]]|$)' || emit ask "$ASK_EXEC"
+      printf '%s' "$seg" | grep -Eq '(^|[[:space:]])-[A-Za-z]*[mi]|(^|[[:space:]])-([[:space:]]|$)|(^|[[:space:]])--' && emit ask "$ASK_EXEC"
+      saw_python=1
       continue ;;
     # `node -e '<script>'` is ALREADY covered by the user's Bash(node:*) allow
     # rule; this hook is the only thing that asks, purely because the node sits in
@@ -445,6 +454,34 @@ if [ "$saw_node" -eq 1 ]; then
   # so `process\n.cwd()` arrives here as `process .cwd()`.
   nd="$nd"'|process[[:space:]]*[.[]'
   printf '%s' "$flat" | grep -Eq "$nd" && emit ask "$ASK_EXEC"
+  printf '%s' "$flat" | grep -Eq "$secret" && emit ask "$ASK_SECRET"
+fi
+
+# (4c) vet an inline python script. Same doctrine as the node scan: noq has
+# already discarded the quoted script, so this runs on the RAW command, and
+# over-matching an innocent string only costs a prompt. The blocklist is
+# allow-readonly-python.sh's, MINUS sys.stdin / input() -- reading the piped
+# response is the whole point here -- PLUS the introspection escapes a pipeline
+# vouch must not miss (dunder walks, getattr, globals), because this hook's allow
+# bypasses deny rules where that hook's blast radius is one standalone command.
+# `os` is blocked as a bare token, not as `os.`, so `from os import system` is
+# caught too; a leading boundary keeps `localhost` and `videos.mp4` from matching.
+if [ "$saw_python" -eq 1 ]; then
+  flat=$(printf '%s' "$cmd" | tr '\n' ' ')
+  pd='subprocess|shutil|pickle|shelve|marshal|ctypes|importlib|__import__|execfile|runpy|tempfile|sqlite3'
+  pd="$pd"'|socket|urllib|httplib|http\.client|http\.server|requests|httpx|aiohttp|ftplib|smtplib|poplib|imaplib|telnetlib|xmlrpc|webbrowser|paramiko'
+  pd="$pd"'|(^|[^[:alnum:]_])(os|pty|ssl|dill|cffi|mmap|fcntl|environ)([^[:alnum:]_]|$)'
+  pd="$pd"'|eval[[:space:]]*\(|exec[[:space:]]*\(|compile[[:space:]]*\(|getattr|setattr|delattr|globals[[:space:]]*\(|locals[[:space:]]*\(|vars[[:space:]]*\(|breakpoint|__[A-Za-z_]+__'
+  pd="$pd"'|sys\.(modules|path|_getframe|settrace|setprofile|addaudithook|exc_info)'
+  pd="$pd"'|\.write[[:space:]]*\(|\.writelines|\.write_text|\.write_bytes|\.truncate[[:space:]]*\(|\.unlink[[:space:]]*\(|\.rmdir[[:space:]]*\(|\.mkdir[[:space:]]*\(|\.rename[[:space:]]*\(|\.replace[[:space:]]*\(|\.touch[[:space:]]*\(|\.chmod[[:space:]]*\(|\.symlink_to|\.hardlink_to|\.rmtree'
+  printf '%s' "$flat" | grep -Eq "$pd" && emit ask "$ASK_EXEC"
+  # open() in a write/append/exclusive/update mode. Anchored to the open( call,
+  # not to any quoted token, so `d["a"]` is not read as mode 'a'. Read modes
+  # carry no w|a|x|+, so open(p) and open(p,'r') pass. The optional backslash is
+  # load-bearing, same as the node require() scan: a double-quoted shell argument
+  # delivers the script as open(\"/tmp/o\",\"w\"), and without it the mode literal
+  # fails to match and a WRITE reaches allow.
+  printf '%s' "$flat" | grep -Eq "open[[:space:]]*\([^)]*\\\\?[\"'][rbtU]*[wax+][rwaxbt+U]*\\\\?[\"']" && emit ask "$ASK_EXEC"
   printf '%s' "$flat" | grep -Eq "$secret" && emit ask "$ASK_SECRET"
 fi
 
