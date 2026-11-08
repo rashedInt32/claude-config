@@ -197,19 +197,28 @@ overrides a hook's `allow`). This hook is their sole authority:
   templating (`--variable`/`--expand-*`), no credential-looking words in the command
   — short flags are checked as *clusters*, so glued forms (`-sd`, `-sO`, `-sXPOST`)
   can't slip past word-boundary regexes,
-- **ask** only on a *clear risk*: a secret path; curl output reaching a shell,
-  interpreter or network tool (`| sh`, `bash -c "$(curl …)"`, `| nc`, `| ssh`) or a
-  `$(…)` run as a command; data, credentials, cookies, a secret-named variable
-  (`$TOKEN`, `$API_KEY`), a substituted value, or a proxy/`--resolve` reroute sent to a
-  non-localhost host; an environment hijack (`PATH=`, `LD_PRELOAD=`, `HOME=`,
-  `*_proxy=`); a `-K` config file; and anything the lexer can't follow (heredocs,
-  backticks, `$'…'`, `$((…))`),
+- **ask** only on a *clear risk*: a secret path; fetched bytes **feeding** a shell,
+  interpreter or network tool — a pipe stage after the curl (`| sh`, `| python3 x.py`,
+  `| nc`), after a `$(curl …)` placeholder (`echo "$(curl …)" | ssh`), an `xargs` that
+  runs anything but a formatter, a file curl wrote that an interpreter then names
+  (`curl -o /tmp/a.py …; python3 /tmp/a.py`), or an inline `python -c`/`node -e` that
+  fails its scan while curl feeds it; `bash -c "$(curl …)"` or a `$(…)` run as a command;
+  data, credentials, cookies, a secret-named variable (`$TOKEN`, `$API_KEY`), a
+  substituted value, or a proxy/`--resolve` reroute sent to a non-localhost host; an
+  environment hijack (`PATH=`, `LD_PRELOAD=`, `HOME=`, `*_proxy=`); a `-K` config file;
+  and an unparseable command (heredoc, backticks, `$'…'`, `$((…))`) whose raw text shows
+  one of those risks,
 - **no opinion** for everything else it can't vouch for — local file writes, `wget`
   downloads, a remote POST/DELETE without a body, `curl "$URL"`, unknown companions like
-  `curl … && npm test`. Claude Code's normal flow decides: the auto-mode classifier, or a
-  regular prompt in default mode. These used to **ask**, but a hook `ask` vetoes the
-  classifier, so routine work prompted every time. Deferring never exits early: every
-  clear-risk gate still runs, and a deferred command can never reach `allow`.
+  `curl … && npm test`, an interpreter that merely shares the line
+  (`node dev-server & sleep 4; curl localhost/…`), a heredoc the lexer can't follow.
+  Claude Code's normal flow decides: the auto-mode classifier, or a regular prompt in
+  default mode. These used to **ask**, but a hook `ask` vetoes the classifier, so
+  routine work prompted every time: a 60-day transcript audit (2026-11-08) found 73
+  asks from this hook, 65 of them approved false positives, almost all dev-server
+  smoke checks beside `node`/`bun` and heredoc scripts that merely contained the word
+  `curl`. Deferring never exits early: every clear-risk gate still runs, and a deferred
+  command can never reach `allow`.
 
 **Command substitution** is lexed, not pattern-matched. A quote-aware lexer lifts every
 `$(…)` body out and vets it like a top-level pipeline, so

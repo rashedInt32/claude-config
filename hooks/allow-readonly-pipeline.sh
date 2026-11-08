@@ -348,7 +348,9 @@ if [ "$saw_sedawk" -eq 1 ]; then
   # boundary (start, ; { } !, an address digit/$, or a closing /) — plus the
   # address-attached path form (`1w/tmp/x`, `$w/tmp/x`) and the s///w and s///e
   # substitution flags (/ and | delimiters).
-  printf '%s' "$scripts" | grep -Eq '(^|[;{}!$/0-9]|[[:space:]])[[:space:]]*[wWrR][[:space:]]+[^[:space:];]|[0-9$][wWrR]/|(^|[;{}!$/0-9]|[[:space:]])[[:space:]]*e([[:space:]]|$)|s/[^/]*/[^/]*/[a-zA-Z0-9]*[we]|s\|[^|]*\|[^|]*\|[a-zA-Z0-9]*[we]' && exit 0
+  # s/// parsing skips ESCAPED delimiters, so `s/https:\/\/host//` is one
+  # substitution with an empty replacement, not an `e` flag on `s/https:\//`.
+  printf '%s' "$scripts" | grep -Eq '(^|[;{}!$/0-9]|[[:space:]])[[:space:]]*[wWrR][[:space:]]+[^[:space:];]|[0-9$][wWrR]/|(^|[;{}!$/0-9]|[[:space:]])[[:space:]]*e([[:space:]]|$)|s/([^/\\]|\\.)*/([^/\\]|\\.)*/[a-zA-Z0-9]*[we]|s\|([^|\\]|\\.)*\|([^|\\]|\\.)*\|[a-zA-Z0-9]*[we]' && exit 0
 fi
 
 printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"every segment is a read-only command (read-only sed/awk allowed; no writes, no command substitution, no redirect to a real file)."}}'
