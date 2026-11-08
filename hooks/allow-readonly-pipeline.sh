@@ -148,7 +148,7 @@ while IFS= read -r seg; do
       [A-Za-z_]*=*)                     # benign VAR=value assignment prefix
         name=${first%%=*}
         case "$name" in
-          PATH|IFS|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|CDPATH|GLOBIGNORE|FIGNORE|FPATH|PS4|PROMPT_COMMAND|HISTFILE|LD_*|DYLD_*|BASH_*|GIT_*)
+          PATH|IFS|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|CDPATH|GLOBIGNORE|FIGNORE|FPATH|PS4|PROMPT_COMMAND|HISTFILE|PAGER|LD_*|DYLD_*|BASH_*|GIT_*)
             exit 0 ;;
         esac
         rest=${seg#*[[:space:]]}
@@ -295,6 +295,39 @@ while IFS= read -r seg; do
 done <<< "$progs"
 
 [ "$found" -eq 1 ] || exit 0       # nothing recognizable -> no opinion
+
+# Second cd pass, on the RAW command with quote CHARACTERS deleted (content
+# kept). The per-segment check above ran on quote-STRIPPED text, so
+# `cd "/tmp/evil"` / `cd '/tmp/evil'` arrived as a bare `cd` (= home, trusted)
+# and `cd $D` / `cd ~/x` looked like relative paths — both let `git log` run in
+# an untrusted repo (core.fsmonitor et al. execute on read-only subcommands).
+# Here `~`, $HOME and ${HOME} expand to the real home, any other `$` is
+# unresolvable -> untrusted, and quoted absolute targets are checked against
+# TRUSTED_ROOTS. This pass only ever SETS cd_untrusted, never clears it.
+if [ "$saw_git" -eq 1 ]; then
+  while IFS= read -r cdt; do
+    case "$cdt" in
+      '~'|'$HOME'|'${HOME}') cdt="" ;;                   # home, same as bare `cd`
+      '~/'*)       cdt="$HOME/${cdt#\~/}" ;;
+      '$HOME/'*)   cdt="$HOME/${cdt#\$HOME/}" ;;
+      '${HOME}/'*) cdt="$HOME/${cdt#\$\{HOME\}/}" ;;
+    esac
+    case "$cdt" in
+      *..*|*'$'*) cd_untrusted=1 ;;                       # climb, or a variable we can't resolve
+      ''|-) : ;;
+      /*)
+        _ok=0
+        for _root in "${TRUSTED_ROOTS[@]}"; do
+          case "$cdt" in "$_root"|"$_root"/*) _ok=1; break ;; esac
+        done
+        [ "$_ok" -eq 1 ] || cd_untrusted=1
+        ;;
+      *) : ;;
+    esac
+  done <<< "$(printf '%s' "$cmd" | tr -d "'\"" | awk '{ gsub(/[;&|]/, "\n"); print }' \
+             | grep -oE '(^|[[:space:]])cd([[:space:]]+[^[:space:]]+|[[:space:]]*$)' \
+             | sed -E 's/^[[:space:]]*cd[[:space:]]*//')"
+fi
 # git + a cd that leaves the trusted roots: let the built-in warning apply.
 [ "$saw_git" -eq 1 ] && [ "$cd_untrusted" -eq 1 ] && exit 0
 
@@ -305,13 +338,17 @@ done <<< "$progs"
 # prompt, which is safe; the danger direction (allowing a hidden write) is what
 # we must never do.
 if [ "$saw_sedawk" -eq 1 ]; then
-  scripts=$(printf '%s' "$cmd" | grep -oE "'[^']*'|\"[^\"]*\"")
+  # The surrounding quote characters are dropped so that `^` below really means
+  # "start of script": with them kept, `sed -n 'w /tmp/x' f` began with a quote,
+  # matched no boundary, and was vouched — a silent write.
+  scripts=$(printf '%s' "$cmd" | grep -oE "'[^']*'|\"[^\"]*\"" | sed -E "s/^['\"]//; s/['\"]\$//")
   # awk: command exec, pipe, getline, and output redirection from a print/printf.
   printf '%s' "$scripts" | grep -Eq 'system[[:space:]]*\(|getline|fflush[[:space:]]*\(|close[[:space:]]*\(|ENVIRON|/dev/std(in|out|err)|print[a-z]*[^;{}]*[>|]|>>|[[:space:]]\|[[:space:]]' && exit 0
   # sed: w/W/r/R (write or read-file) and e (execute) commands — after a command
   # boundary (start, ; { } !, an address digit/$, or a closing /) — plus the
-  # s///w and s///e substitution flags (/ and | delimiters).
-  printf '%s' "$scripts" | grep -Eq '([;{}!$/0-9]|[[:space:]])[[:space:]]*[wWrR][[:space:]]+[^[:space:];]|([;{}!$/0-9]|[[:space:]])[[:space:]]*e([[:space:]]|$)|s/[^/]*/[^/]*/[a-zA-Z0-9]*[we]|s\|[^|]*\|[^|]*\|[a-zA-Z0-9]*[we]' && exit 0
+  # address-attached path form (`1w/tmp/x`, `$w/tmp/x`) and the s///w and s///e
+  # substitution flags (/ and | delimiters).
+  printf '%s' "$scripts" | grep -Eq '(^|[;{}!$/0-9]|[[:space:]])[[:space:]]*[wWrR][[:space:]]+[^[:space:];]|[0-9$][wWrR]/|(^|[;{}!$/0-9]|[[:space:]])[[:space:]]*e([[:space:]]|$)|s/[^/]*/[^/]*/[a-zA-Z0-9]*[we]|s\|[^|]*\|[^|]*\|[a-zA-Z0-9]*[we]' && exit 0
 fi
 
 printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"every segment is a read-only command (read-only sed/awk allowed; no writes, no command substitution, no redirect to a real file)."}}'

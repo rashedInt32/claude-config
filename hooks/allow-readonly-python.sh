@@ -43,6 +43,12 @@
 #     builtin exec/eval and __import__/importlib dynamic forms are.
 
 cmd="$(jq -r '.tool_input.command // empty')"
+
+# Command substitution or backticks ANYWHERE -- including inside the double-
+# quoted -c script, where the shell still expands them before python runs --
+# means the script we scan is not the script that executes. Bail outright;
+# the skeleton check below cannot see inside quotes.
+printf '%s' "$cmd" | grep -Eq '\$\(|`' && exit 0
 [ -z "$cmd" ] && exit 0
 
 # --- structural: must be a single python -c invocation, nothing chained -------
@@ -89,7 +95,12 @@ printf '%s' "$cmd" | grep -Eq "$danger" && exit 0
 # builtin open() in a write/append/exclusive/update mode -> bail. Read modes
 # (default / 'r' / 'rb' / 'rt') carry no w|a|x|+, so json.load(open(p)) passes.
 # Matches a quoted mode-literal made ONLY of mode chars that includes w|a|x|+.
-printf '%s' "$cmd" | grep -Eq "[\"'][rbtU]*[wax+][rwaxbt+U]*[\"']" && exit 0
+# Anchored to an open( call or a mode= keyword rather than any quoted token:
+# unanchored, a regex literal like r'a+' read as mode "a+" and bailed on
+# innocent re.compile calls. The \\? tolerates the escaped quotes a double-
+# quoted shell arg delivers (open(\"/tmp/o\",\"w\")) -- without it that form
+# reached allow, a silent write.
+printf '%s' "$cmd" | grep -Eq "(open[[:space:]]*\([^)]*|mode[[:space:]]*=[[:space:]]*)\\\\?[\"'][rbtU]*[wax+][rwaxbt+U]*\\\\?[\"']" && exit 0
 
 # secret path referenced anywhere -- including inside the -c script, which
 # deny-secret-access strips before its own scan -> don't vouch, let it prompt.

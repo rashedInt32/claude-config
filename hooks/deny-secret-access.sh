@@ -24,19 +24,36 @@ cmd="$(jq -r '.tool_input.command // empty')"
 # neutralize safe .env lookalikes so config templates don't match.
 noq=$(printf '%s' "$cmd" | sed -E "s/'[^']*'//g; s/\"[^\"]*\"//g")
 noq=$(printf '%s' "$noq" | sed -E 's/\.env\.(example|sample|template|dist|defaults|schema)/.ENVSAFE/g')
+# `process.env.FOO` / `import.meta.env.VITE_X` are code, not files: without this
+# an unquoted `grep -rn process.env.NODE_ENV src` was denied.
+noq=$(printf '%s' "$noq" | sed -E 's/(process|import\.meta|Deno|Bun)\.env(\.[A-Za-z0-9_]+)?/PROCENV/g')
 
 # secret-path patterns (mirrors the Read/Edit/Write deny list)
-secret='(\.env([^[:alnum:].]|$)|\.env\.[A-Za-z0-9_.-]+|\.ssh([^[:alnum:].]|$)|\.aws([^[:alnum:].]|$)|\.gnupg([^[:alnum:].]|$)|\.azure([^[:alnum:].]|$)|\.kube([^[:alnum:].]|$)|\.config/gcloud|(^|/)secrets/|(^|/)id_(rsa|dsa|ecdsa|ed25519)([^[:alnum:]]|$)|\.pem([^[:alnum:]]|$)|\.key([^[:alnum:]]|$)|\.p12([^[:alnum:]]|$)|\.pfx([^[:alnum:]]|$)|\.keystore([^[:alnum:]]|$)|\.netrc([^[:alnum:]]|$)|\.git-credentials|\.docker/config\.json|service-account[A-Za-z0-9_.-]*\.json|(^|[/[:space:]])credentials([[:space:];|&]|$)|\.secret([^[:alnum:]]|$))'
+# NOTE: extension-only secrets (.pem/.key/.p12/.pfx/.keystore/.secret) are matched
+# ONLY when the token carries a path separator, or sits directly after a
+# file-reading command. `server.key` and `tier.key` are lexically identical, so an
+# unanchored `\.key` denied ordinary code such as `resolveMatchTier(s).key`.
+# secret_loose keeps the original unanchored form for checks whose input is a
+# single extracted token (a redirect target, a cp source), where code cannot appear.
+secret='(\.env([^[:alnum:].]|$)|\.env\.[A-Za-z0-9_.-]+|\.ssh([^[:alnum:].]|$)|\.aws([^[:alnum:].]|$)|\.gnupg([^[:alnum:].]|$)|\.azure([^[:alnum:].]|$)|\.kube([^[:alnum:].]|$)|\.config/gcloud|(^|/)secrets/|(^|/)id_(rsa|dsa|ecdsa|ed25519)([^[:alnum:]]|$)|[A-Za-z0-9_~.-]*/[A-Za-z0-9_~./-]*\.(pem|key|p12|pfx|keystore|secret)([^[:alnum:]]|$)|(^|[;|&[:space:]])(cat|bat|less|more|head|tail|nl|xxd|od|strings|base64|cp|mv|scp|rsync|tar|zip|curl|wget|openssl|ssh-keygen|gpg|dd|awk|sed|grep|rg)[[:space:]]+([^[:space:];|&]+[[:space:]]+){0,4}[A-Za-z0-9_~.-]+\.(pem|key|p12|pfx|keystore|secret)([^[:alnum:]]|$)|\.netrc([^[:alnum:]]|$)|\.git-credentials|\.docker/config\.json|service-account[A-Za-z0-9_.-]*\.json|(^|[/[:space:]])credentials(\.(json|ya?ml|db|ini))?([[:space:];|&]|$))'
+secret_loose='(\.env([^[:alnum:].]|$)|\.env\.[A-Za-z0-9_.-]+|\.ssh([^[:alnum:].]|$)|\.aws([^[:alnum:].]|$)|\.gnupg([^[:alnum:].]|$)|\.azure([^[:alnum:].]|$)|\.kube([^[:alnum:].]|$)|\.config/gcloud|(^|/)secrets/|(^|/)id_(rsa|dsa|ecdsa|ed25519)([^[:alnum:]]|$)|\.pem([^[:alnum:]]|$)|\.key([^[:alnum:]]|$)|\.p12([^[:alnum:]]|$)|\.pfx([^[:alnum:]]|$)|\.keystore([^[:alnum:]]|$)|\.netrc([^[:alnum:]]|$)|\.git-credentials|\.docker/config\.json|service-account[A-Za-z0-9_.-]*\.json|(^|[/[:space:]])credentials(\.(json|ya?ml|db|ini))?([[:space:];|&]|$)|\.secret([^[:alnum:]]|$))'
 
-# no secret path referenced -> nothing to do
-printf '%s' "$noq" | grep -Eq "$secret" || exit 0
+# redirect targets are single tokens, so code can never appear in them: they are
+# matched with the loose pattern and must be extracted BEFORE the gate below.
+redir_targets=$(printf '%s' "$noq" | grep -oE '>>?[[:space:]]*[^[:space:];|&<>]+' | sed -E 's/^>>?[[:space:]]*//')
+
+# no secret path referenced -> nothing to do. The gate stays STRICT: step (b) denies on
+# the program name alone, so a loose gate would re-deny `node -e "...tier.key..."`.
+if ! printf '%s' "$noq" | grep -Eq "$secret" && ! printf '%s' "$redir_targets" | grep -Eq "$secret_loose"; then
+  exit 0
+fi
 
 DENY="exposes a secret path (.env / private key / credential store) via a content read, copy, transmit, or write. Bash access to secret contents is blocked by policy."
 emit_deny() { printf '%s' "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"$DENY\"}}"; exit 0; }
 
 # (a) output redirection ( > / >> ) whose target is a secret path -> deny (write/overwrite a secret)
-for t in $(printf '%s' "$noq" | grep -oE '>>?[[:space:]]*[^[:space:];|&<>]+' | sed -E 's/^>>?[[:space:]]*//'); do
-  printf '%s' "$t" | grep -Eq "$secret" && emit_deny
+for t in $redir_targets; do
+  printf '%s' "$t" | grep -Eq "$secret_loose" && emit_deny
 done
 
 # (a2) narrow carve-outs -> EXIT 0 (no opinion), deferring to the normal prompt,
@@ -62,7 +79,7 @@ if ! printf '%s' "$noq" | grep -Eq '[;&|<>`]|\$\('; then
         if [ $# -eq 2 ]; then
           # dest is a .env-family path AND source references no secret (the source
           # .env.example was already neutralized to .ENVSAFE above).
-          if printf '%s' "$2" | grep -Eq "$envfam" && ! printf '%s' "$1" | grep -Eq "$secret"; then
+          if printf '%s' "$2" | grep -Eq "$envfam" && ! printf '%s' "$1" | grep -Eq "$secret_loose"; then
             exit 0
           fi
         fi
@@ -77,6 +94,13 @@ if ! printf '%s' "$noq" | grep -Eq '[;&|<>`]|\$\('; then
       ;;
   esac
 fi
+
+# (a3) object-path syntax (`git show HEAD:.env`, `git cat-file -p REV:path`)
+# prints tracked secret CONTENT even though git itself is metadata-safe in (b).
+# The token after the colon is a single path, so the loose pattern applies.
+for t in $(printf '%s' "$noq" | grep -oE '[^[:space:];|&]+:[^[:space:];|&]+' | sed -E 's/^[^:]*://'); do
+  printf '%s' "$t" | grep -Eq "$secret_loose" && emit_deny
+done
 
 # (b) every command-position program must be a metadata-only op; anything that
 # reads/copies/transmits/interprets contents -> deny.

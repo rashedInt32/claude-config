@@ -32,6 +32,11 @@ scripts/
   check-secrets.sh            # (maintainer) pre-commit: block a commit that stages a credential
 tests/
   git-flag-guard.bats         # deny/allow/silent cases for the git guard
+  ask-on-force-push.bats      # ask/silent cases for the force-push guard
+  allow-localhost-curl.bats   # allow / clear-risk ask / silent-defer cases for the curl hook
+  allow-readonly-pipeline.bats # allow/silent cases for the read-only pipeline vouch (cd+git, sed/awk, xargs, $())
+  allow-readonly-python.bats  # allow/silent cases for the read-only `python -c` vouch
+  deny-secret-access.bats     # deny/silent cases for the secret-path guard
 settings.example.json         # permissions (allow/deny/ask) + hook wiring + editorMode
 keybindings.example.json      # Shift+Enter = newline (so plain Enter submits)
 CLAUDE.example.md             # optional global guidelines (skill routing)
@@ -458,10 +463,12 @@ printf '#!/usr/bin/env bash\nexec "$(git rev-parse --show-toplevel)/scripts/chec
 
 ## Contributing / maintainer setup
 
-Tests for the git guard use [bats](https://github.com/bats-core/bats-core):
+Every PreToolUse hook has a regression suite in `tests/`, run with
+[bats](https://github.com/bats-core/bats-core):
 
 ```sh
 brew install bats-core        # or: npm i -g bats
+bats tests/                   # all hooks, ~220 cases
 bats tests/git-flag-guard.bats
 ```
 
@@ -469,8 +476,16 @@ They assert three outcomes per command — `deny` (the bypass the hook exists to
 stop), `allow` (read-only, vouched so it doesn't prompt), and `silent` (no
 opinion, falls through to the normal rules). A `silent` expectation is a real
 assertion: it means the hook correctly recognised the command as none of its
-business. Run them before touching `hooks/git-flag-guard.sh` — the deny cases
-are the ones that must never regress.
+business. Run them before touching any hook — a hook `allow` bypasses every
+deny rule, so the `silent`/`deny` cases are the ones that must never regress.
+
+Each file takes `HOOK=<path>` to test a copy that lives elsewhere (your live
+`~/.claude/hooks/`), and `allow-readonly-pipeline.bats` takes
+`TRUSTED_ROOT=<dir>` when your `TRUSTED_ROOTS` differ from the placeholder.
+When a command surprises you in daily use, add it here first: the suite is the
+one place these lessons survive. (Its first run on the full set found three
+silent-write holes and two false denials that had lived in the hooks for
+months.)
 
 Git does not track `.git/hooks/`, so the two maintainer checks in `scripts/`
 have to be wired up by hand once per clone:
