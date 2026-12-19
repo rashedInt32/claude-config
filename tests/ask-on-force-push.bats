@@ -3,9 +3,9 @@
 # Regression tests for hooks/ask-on-force-push.sh.
 #
 # Why this hook exists: `permissions.ask` patterns are PREFIX matches, so
-# `Bash(git push --force:*)` only fires when the flag sits immediately after
+# `Bash(git push --force *)` only fires when the flag sits immediately after
 # `push`. `git push origin main --force` matches nothing. While a blanket
-# `Bash(git push:*)` ask rule was in place that gap was hidden, because every
+# `Bash(git push *)` ask rule was in place that gap was hidden, because every
 # push prompted anyway. This hook closes it directly, so force-push protection
 # no longer depends on argument order.
 #

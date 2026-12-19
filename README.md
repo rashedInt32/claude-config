@@ -1,15 +1,14 @@
 # claude-config
 
 A curated [Claude Code](https://docs.claude.com/en/docs/claude-code) permission setup
-plus six safety hooks (and two workflow hooks). The guiding principle:
+plus seven safety hooks. The guiding principle:
 
 > **Read freely, gate on write.** Investigation/read commands run without prompting;
 > anything that changes state (writes, pushes, history rewrites, installs, deletes)
 > still asks.
 
-The real value is `settings.example.json` (the permission model) and the six safety
-hooks in `hooks/` that close gaps a static allowlist can't. Two extra workflow hooks
-typecheck edited TypeScript at the end of each turn.
+The real value is `settings.example.json` (the permission model) and the seven safety
+hooks in `hooks/` that close gaps a static allowlist can't.
 
 ## What's inside
 
@@ -18,15 +17,14 @@ hooks/
   deny-secret-access.sh       # block Bash access to .env / keys / credential stores
   ask-on-force-push.sh        # always confirm a force push, in any argument order
   git-flag-guard.sh           # close the `git -C` / global-flag bypass
+  vercel-guard.sh             # deny every Vercel CLI call except read-only subcommands
   allow-localhost-curl.sh     # auto-allow localhost curl/wget + read-only remote GET/HEAD probes, ask only on clear risks
   allow-readonly-pipeline.sh  # auto-allow all-read-only pipelines (incl. read-only git + sed/awk) the built-in matcher balks at
   allow-readonly-python.sh    # auto-allow read-only `python -c` inspection one-liners
-  record-ts-edit.sh           # (workflow) note which .ts/.tsx files were edited this turn
-  typecheck-on-stop.sh        # (workflow) typecheck those projects when the turn ends
-commands/
-  rv.md                       # /rv  — two-stage diff review: detect, then validate each finding in a fresh context
-  bugfix.md                   # /bugfix — reproduce, fix, prove fixed, review
-  strict.md                   # /strict — hard rules preamble for a task
+skills/
+  rv/SKILL.md                 # /rv  — two-stage diff review: detect, then validate each finding in a fresh context
+  bugfix/SKILL.md             # /bugfix — reproduce, fix, prove fixed, review
+  strict/SKILL.md             # /strict — hard rules preamble for a task
 scripts/
   check-deny-drift.sh         # (maintainer) warn when the example's deny list falls behind the real config
   check-secrets.sh            # (maintainer) pre-commit: block a commit that stages a credential
@@ -37,6 +35,7 @@ tests/
   allow-readonly-pipeline.bats # allow/silent cases for the read-only pipeline vouch (cd+git, sed/awk, xargs, $())
   allow-readonly-python.bats  # allow/silent cases for the read-only `python -c` vouch
   deny-secret-access.bats     # deny/silent cases for the secret-path guard
+  vercel-guard.bats           # deny/silent cases for the Vercel CLI guard
 settings.example.json         # permissions (allow/deny/ask) + hook wiring + editorMode
 keybindings.example.json      # Shift+Enter = newline (so plain Enter submits)
 CLAUDE.example.md             # optional global guidelines (skill routing)
@@ -61,7 +60,7 @@ CLAUDE.example.md             # optional global guidelines (skill routing)
    blocks (arrays are additive — don't drop your existing entries). The hook commands
    reference `$HOME/.claude/hooks/...`, so they work for any user.
 
-3. **Point the three machine-specific settings at your own paths.**
+3. **Point the two machine-specific settings at your own paths.**
 
    a. In `permissions.allow`, replace
    ```
@@ -76,9 +75,6 @@ CLAUDE.example.md             # optional global guidelines (skill routing)
    roots where `cd <repo> && git log` sweeps are auto-approved; if your code isn't under
    one of them, read-only git will still prompt. `$HOME` **does** expand here.
 
-   c. In `hooks/record-ts-edit.sh`, optionally set `SKIP_GLOB` to exclude a repo from
-   auto-typechecking. Leave the placeholder to typecheck everything.
-
 4. **(Optional) Editor mode & keybindings.** `settings.example.json` sets
    `"editorMode": "vim"` for vim-style editing in the prompt box (`/config` →
    *Editor mode* to toggle, or `"normal"` to disable). To make plain **Enter** submit
@@ -90,25 +86,25 @@ CLAUDE.example.md             # optional global guidelines (skill routing)
    newline fallbacks. Terminals like iTerm2/WezTerm/Ghostty/Kitty pass Shift+Enter through
    natively.
 
-5. **(Optional) Slash commands & global guidelines.**
+5. **(Optional) Skills & global guidelines.**
    ```sh
-   mkdir -p ~/.claude/commands
-   cp commands/*.md ~/.claude/commands/    # adds /rv, /bugfix and /strict
+   mkdir -p ~/.claude/skills
+   cp -R skills/* ~/.claude/skills/        # adds /rv, /bugfix and /strict
    cp CLAUDE.example.md ~/.claude/CLAUDE.md
    ```
-   See [Slash commands & guidelines](#slash-commands--guidelines) below. `CLAUDE.md` is
+   See [Skills & guidelines](#skills--guidelines) below. `CLAUDE.md` is
    user-global guidance — merge it into yours rather than overwriting if you already have one.
 
 6. **Restart Claude Code.** Hooks hot-reload, but **permission rules are read at
    startup** — changes to `allow`/`deny`/`ask` only take effect after a restart (or
    reopening via `/hooks`).
 
-## The six hooks
+## The seven hooks
 
 ### `deny-secret-access.sh`
 The `deny` rules for secrets (`Read(.env)`, `Read(~/.ssh/**)`, `Read(//**/*.pem)`, …) are scoped
 to the **Read/Edit/Write tools** — Bash bypasses them, and `cat`/`grep`/`rg`/`cp` are allowlisted
-with `:*`, so `cat .env` or `cat ~/.ssh/id_rsa` would read secrets straight to stdout. This hook
+as `Bash(cat *)` and the like, so `cat .env` or `cat ~/.ssh/id_rsa` would read secrets straight to stdout. This hook
 extends the same protection to Bash. When a command references a secret path (`.env`, `id_rsa`/
 `id_ed25519`, `*.pem`/`*.key`/`*.p12`, `.aws`/`.ssh`/`.gnupg`/`.kube`/gcloud dirs, `.netrc`,
 `.git-credentials`, `.docker/config.json`, `service-account*.json`, `secrets/`, `*.secret`) it is
@@ -139,9 +135,9 @@ still confirms, so an imperfect match can at worst cost you a keystroke):
 
 
 ### `ask-on-force-push.sh`
-`permissions.ask` patterns are **prefix matches**, so `Bash(git push --force:*)` only fires
+`permissions.ask` patterns are **prefix matches**, so `Bash(git push --force *)` only fires
 when the flag sits immediately after `push`. **`git push origin main --force` matches nothing.**
-A blanket `Bash(git push:*)` ask rule hides that gap by prompting on every push — but the
+A blanket `Bash(git push *)` ask rule hides that gap by prompting on every push — but the
 moment you drop it to cut friction, force pushes become classifier-reviewed instead of
 confirmed. This hook closes the gap directly, so force-push protection no longer depends on
 argument order or on the blanket rule staying in place.
@@ -158,7 +154,7 @@ matters here — a hook `ask` outranks auto mode, so over-matching would drag sa
 to a manual prompt. See `tests/ask-on-force-push.bats`.
 
 ### `git-flag-guard.sh`
-Allow rules are **prefix matches** (`Bash(git diff:*)`). A leading global flag shifts the
+Allow rules are **prefix matches** (`Bash(git diff *)`). A leading global flag shifts the
 prefix: `git -C /path push` starts with `git -C`, not `git push`, so it slips past both
 your `ask` rule on `git push` and your `deny` rules. This hook resolves the *real*
 subcommand after skipping global flags (`-C`, `-c`, `--git-dir`, `--work-tree`, …) and:
@@ -179,6 +175,26 @@ Two refinements keep that rule from over- and under-firing:
 
 It scans the whole command, so compound forms like `ls && git -C /x push` are caught too.
 Tokenizes without `eval`/command-substitution, so the guard itself can't be injected.
+
+### `vercel-guard.sh`
+The Vercel CLI runs with the logged-in account's full rights. Prefix `deny` rules can block
+`vercel deploy`, but they can't say "only these subcommands": bare `vercel`, `vercel --prod`
+and `vercel <unknown word>` all deploy, because the CLI reads an unknown first word as a path.
+This hook finds every vercel call in the command, wherever it sits (`npx`, `pnpm dlx`, `bunx`,
+an absolute path, `bash -c "…"`), and **denies** it unless the subcommand is read-only:
+`logs`, `inspect`, `ls`/`list`, `whoami`, `login`/`logout`, `help`, or an info flag like
+`--version`. It never allows. A read-only call falls through to the normal rules, which
+allowlist those subcommands.
+
+It fails closed. Quotes, backslashes and case are stripped before matching, so `'vercel'` and
+`v""ercel` can't hide. That has a price:
+- `grep vercel` is denied too. Search with `grep verce[l]`.
+- A global flag before the subcommand (`vercel --scope team logs`) is denied. Put it after.
+- The words `vercel deploy` inside a quoted commit message are denied. Write the message to a
+  file and use `git commit -F`.
+
+It does not catch a name built at runtime (`$VAR`, `$(printf …)`). The 24 Vercel `deny` rules in
+`settings.example.json` stay as a second layer. See `tests/vercel-guard.bats`.
 
 ### `allow-localhost-curl.sh`
 `curl`/`wget` are deliberately **not** in the static `ask` list (an explicit `ask` rule
@@ -325,7 +341,7 @@ secret paths. If you want a hard wall, deny `sed`/`awk` outright (you lose in-pl
 can't fix: interpreters are deliberately excluded from `allow-readonly-pipeline`'s read-only
 set (they run arbitrary code), **and** a built-in Claude Code heuristic — *"newline followed by
 `#` inside a quoted argument can hide arguments from path validation"* — forces an `ask` that
-`Bash(python3:*)` cannot override. Only a hook `allow` can, and a Python comment on its own
+`Bash(python3 *)` cannot override. Only a hook `allow` can, and a Python comment on its own
 line trips it every time.
 
 This hook is python's sole authority, and vouches exactly one narrow shape:
@@ -342,57 +358,37 @@ So `python3 -c "import json;print(json.load(open('a.json'))['k'])"` runs silentl
 that writes, shells out, reaches the network, or reads a `.env` falls back to a prompt. Same
 doctrine as its siblings: a hook `allow` bypasses `deny`, so the scan errs toward **bailing** — a
 false prompt is safe, a false allow is not. Footgun-prevention, not a sandbox (`python3` is
-already as powerful as the allowlisted `node:*`).
+already as powerful as the allowlisted `Bash(node *)`).
 
-## Workflow hooks (TypeScript typecheck on stop)
-
-These two aren't about safety — they keep a fast feedback loop on TypeScript edits without
-adding per-edit noise. Wired as `PostToolUse` (Write|Edit) and `Stop` in `settings.example.json`.
-
-### `record-ts-edit.sh`
-A `PostToolUse` hook on `Write|Edit`. It does **no** typechecking — it just appends each edited
-`.ts`/`.tsx` path to a per-session queue file (`$TMPDIR/claude-tsq-<session>.txt`). Instant and
-silent, so editing produces zero prompts or delay. Set `SKIP_GLOB` at the top to exclude repos
-you never want auto-typechecked (e.g. a vendored repo with its own checks); leave it pointing at a
-non-existent path to check everything.
-
-### `typecheck-on-stop.sh`
-A `Stop` hook that fires once when the turn ends. It reads the queue, resolves the nearest
-`package.json` above each edited file, and typechecks each unique project — preferring
-`pnpm typecheck`, falling back to a local `tsc --noEmit`.
-
-It is **warn-only**: on failure it surfaces the errors in files you edited this turn as a
-non-blocking note and the turn ends normally. An earlier version blocked once to force a fix
-round-trip; that traded a real interruption for a check you can act on when you choose. Errors
-elsewhere in the project are left alone — only files touched this turn are reported. The queue is
-cleared either way.
-
-To skip the typecheck entirely, create the opt-out sentinel:
-```sh
-touch ~/.claude/.no-typecheck    # rm it to re-enable
-```
-
-## Slash commands & guidelines
+## Skills & guidelines
 
 Optional, unrelated to the permission model — copy them or don't.
 
 ### `/rv` — review a diff
-Hands **only the diff** (never the conversation or the writer's reasoning) to a fresh-context
-code-reviewer subagent, whose stance is *assume the code is wrong*. It picks the diff
-automatically — explicit `$ARGUMENTS` range, else uncommitted changes, else the branch against
-its merge-base — and reports it before reviewing. Flags **only** correctness bugs, gaps against
-stated requirements, and security issues; style and refactors go in a separate non-blocking
-"optional" list. Hunts specifically for code that typechecks but misbehaves (eager vs lazy, wrong
-default, inverted condition, off-by-one, stale state), workarounds that need a long comment to
-justify themselves, and weakened or deleted assertions. Told plainly not to invent issues to look
-useful.
+A precision-biased review in two stages. Stage 1 hands **only the diff** (never the
+conversation or the writer's reasoning) to a fresh-context subagent that finds candidates.
+Stage 2 gives each candidate to its own fresh subagent, in parallel, whose job is to
+**refute** it. Only confirmed findings are shown. The stance is skeptical, not presumptive:
+"this diff is clean" is a correct and common outcome, because false positives cost more than
+missed nitpicks.
+
+It picks the diff automatically: an explicit `$ARGUMENTS` range, else uncommitted changes, else
+the branch against its merge-base. A **re-review rule** limits a second pass to code that landed
+after the last review-fix commit, so a review loop terminates. A **skip gate** stops on trivially
+correct diffs like version bumps or lockfiles. It flags **only** correctness bugs, gaps against
+stated requirements, and security issues with a concrete attack path. It hunts for code that
+typechecks but misbehaves (eager vs lazy, wrong default, inverted condition, off-by-one, stale
+state), workarounds that need a long comment, weakened or deleted assertions, and untouched
+callers the diff breaks. An explicit "never report" list drops pre-existing issues, linter
+findings, style, speculation and hardening wishes.
 
 It is told to **prove findings by execution** — a reproduced bug beats a plausible one — and may
 build, test, and drive loopback. That capability needs a leash, so it must stop and ask before
 reaching a non-loopback host, writing outside a scratch directory, or using credentials from the
 environment. A local server is usually already running: it reuses that one after confirming the
 server actually serves the current diff, and it may never kill or restart a server it did not
-start. Output is findings only, with at most three lines on what the change gets right.
+start. Output is findings only, worst first, with a short `optional:` list and a `Not checked:`
+line.
 
 ### `/bugfix` — reproduce, fix, prove, review
 A six-step loop for bug work, built around one rule: **no red check, no fix.** Step 1 builds a
@@ -402,8 +398,9 @@ throwaway test when devtools can't reach it, or a Playwright script only for int
 If no check can be built it stops rather than hypothesising. Visual bugs are handed back with
 that said plainly, because a screenshot is not an assertion.
 
-It then **pauses for your approval** of the diagnosis before touching code. After the fix it
-re-runs the *same* invocation, which must now go green, and shows red and green together. The
+It then **pauses for your approval** of the diagnosis before touching code. The fix greps every
+caller of the function it touches, fixes the root cause once in shared code, and reuses what the
+repo already has instead of adding a dependency. After the fix it re-runs the *same* invocation, which must now go green, and shows red and green together. The
 repro is throwaway by default: at the end it asks whether to keep or bin it, with a
 recommendation — keep if the bug reached users or sits at a stable seam, bin if it drives
 internals or needed heavy mocking. Finishes by running `/rv` on the diff. Never commits, never
@@ -455,12 +452,18 @@ printf '#!/usr/bin/env bash\nexec "$(git rev-parse --show-toplevel)/scripts/chec
 ## Permission model at a glance
 
 - **allow** — read-only git (incl. plumbing), coreutils, search tools, and JS runtimes
-  (`node/npm/pnpm/bun` for build/run — installs are gated by the hook above).
+  (`node/npm/pnpm/bun` for build/run — installs are gated by the hook above), and read-only
+  `vercel` subcommands (`logs`, `inspect`, `ls`/`list`, `whoami`).
 - **ask** — `git push`/`--force`, `git reset --hard`, `rebase`, `filter-branch`,
   `clean -f/-fd`. (`curl`/`wget` are handled by the hook, not listed here.)
 - **deny** — secrets (`.env`, SSH/GPG/cloud creds) via the Read/Edit tools **and via Bash**
-  (the `deny-secret-access.sh` hook), `sudo`/`su`, `--no-verify` commits, `push --mirror`, and
-  catastrophic `rm -rf` / `mkfs` / `dd` / `shutdown` forms.
+  (the `deny-secret-access.sh` hook), `sudo`/`su`, `--no-verify` commits, `push --mirror`,
+  edits to any repo's `.git/hooks/`, Vercel deploys and remote changes (rules plus the
+  `vercel-guard.sh` hook), and catastrophic `rm -rf` / `mkfs` / `dd` / `shutdown` forms.
+
+> **Note on rule paths.** In user settings a single leading `/` anchors at `~/.claude`, not
+> the filesystem root. That is why the hooks deny is `Edit(//**/.git/hooks/**)`: the older
+> `Edit(/.git/hooks/**)` only matched `~/.claude/.git/hooks/` and protected nothing else.
 
 > **Note on `Write(.env)`.** *Reading* a `.env` is denied everywhere, but **creating** one is
 > not: there are no `Write(.env*)` deny rules, so scaffolding a fresh `.env` goes through the
@@ -477,7 +480,7 @@ Every PreToolUse hook has a regression suite in `tests/`, run with
 
 ```sh
 brew install bats-core        # or: npm i -g bats
-bats tests/                   # all hooks, ~220 cases
+bats tests/                   # all hooks, ~255 cases
 bats tests/git-flag-guard.bats
 ```
 

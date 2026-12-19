@@ -1,5 +1,9 @@
+---
+name: strict
+description: Apply these rules to the task below. They are hard rules, not suggestions.
+---
+
 Apply these rules to the task below. They are hard rules, not suggestions.
-(From the Bun-in-Rust rewrite playbook.)
 
 1. No workarounds, no stubs. If you need a long comment to justify why a workaround
    is OK, the code is wrong. Fix the code instead.

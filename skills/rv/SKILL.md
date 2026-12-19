@@ -1,4 +1,5 @@
 ---
+name: rv
 description: Review a diff for correctness, requirement gaps, and security. Two-stage, validated.
 ---
 
@@ -26,9 +27,9 @@ manufacture a review for a diff that does not need one.
 ## Stance
 
 Skeptical, not presumptive. Read the diff assuming it is probably fine, then look for
-the specific ways it is not. "This diff is clean" is a correct and common outcome. You
-are not graded on finding something. False positives cost more than missed nitpicks:
-they burn the reviewer's trust and their afternoon.
+the specific ways it is not. "This diff is clean" is a correct and common outcome.
+False positives cost more than missed nitpicks: they burn the reviewer's trust and
+their afternoon.
 
 Only code **introduced by this diff** is in scope. Pre-existing problems in surrounding
 lines are out of scope even when you can see them.
@@ -40,7 +41,8 @@ lines are out of scope even when you can see them.
 - security issues with a concrete attack path
 
 This list overrides the reviewer persona. The `code-reviewer` subagent carries a
-five-dimension framework and a Critical/Important/Suggestion template. Ignore both.
+five-dimension framework, severity labels, a verdict line, and an output template.
+Ignore all of them.
 Readability, architecture, abstraction level, and performance are out of scope unless
 they produce a concrete wrong result. Emit no verdict line, no score, no summary section.
 
@@ -54,6 +56,9 @@ they produce a concrete wrong result. Emit no verdict line, no score, no summary
   the code is probably wrong
 - weakened, skipped, or deleted tests and assertions
 - a fix that treats the symptom while the reported cause is still live
+- a caller the diff does not touch but breaks: a changed return value, field
+  name, or behaviour the typechecker cannot see. Grep every caller of each
+  changed function or export. The diff introduced the break, so it is in scope.
 
 ## Never report these
 
@@ -84,14 +89,9 @@ Drop these silently, at any confidence:
 
 ## Confidence
 
-Score each finding 1-10.
-
-- 1-3: speculative, likely noise
-- 4-6: plausible, needs proof
-- 7-10: concrete, with a named failing input and its wrong output
-
-**Report nothing below 8.** Do not report low-confidence findings under a softer heading.
-Better to miss a theoretical issue than to flood the report.
+Report a finding only when it names a concrete failing input and the wrong output it
+produces. Plausible-but-unproven findings do not make the report. Better to miss a
+theoretical issue than to flood it.
 
 ## Procedure
 
@@ -107,11 +107,11 @@ not stage 1's reasoning. Its job is to refute, not confirm. It must:
 - read the rest of the file and the callers, checking for the guard stage 1 assumed missing
 - confirm the trigger is reachable from real usage
 - reproduce it by execution where possible
-- return a confidence score and a one-line verdict
+- return confirmed or refuted, with a one-line verdict
 
 Default to refuted when uncertain.
 
-**Stage 3 — filter.** Drop everything scoring below 8. Report what remains. If nothing
+**Stage 3 — filter.** Drop everything not confirmed. Report what remains. If nothing
 remains, say so plainly in one line.
 
 ## Proving findings
@@ -147,8 +147,15 @@ Result: <the wrong output or crash>
 Fix: <one or two lines>
 ```
 
-At most three lines on what the change gets right, and only where it bears on
-correctness — a necessary deletion, a fix that closes a real bug. Otherwise skip it.
+Order them worst-first by blast radius. Not diff order, and not the order you found
+them. Data loss or a reachable security hole first, then a wrong result a user sees,
+then a wrong result contained inside one module.
+
+Note what the change gets right only where it bears on correctness: a necessary
+deletion, a fix that closes a real bug. Keep it brief. Otherwise skip it.
 
 Anything that failed the confidence bar but you still think is worth a look goes under a
-final `optional:` heading, one line each, no elaboration. Never more than three.
+final `optional:` heading, one line each, no elaboration. Only the few that matter most.
+
+End with one line, `Not checked:`, naming anything that mattered and could not
+be checked. Skip the line if there is nothing.

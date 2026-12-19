@@ -1,3 +1,8 @@
+---
+name: bugfix
+description: Fix a bug: reproduce it, fix it, prove it fixed, review the diff.
+---
+
 Fix a bug: reproduce it, fix it, prove it fixed, review the diff.
 
 Bug: $ARGUMENTS
@@ -33,6 +38,12 @@ Wait for my go-ahead before you change any code.
 ## 3. Fix
 
 Smallest change that addresses the cause, not the symptom.
+
+Before you edit, grep every caller of the function you touch. Fix the root
+cause once in the shared code, not in one caller.
+
+Reuse what the repo has. Use it the way the surrounding code does. A house
+component beats a native widget. Never add a dependency for a few lines.
 
 Run `/mattpocock-skills:tdd` only if the fix adds or changes behaviour at a seam.
 Writing a repro test is not TDD. Skip the skill for that.
