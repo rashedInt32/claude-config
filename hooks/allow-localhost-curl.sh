@@ -79,6 +79,48 @@ xargs_risky() {
   case "$xargs_safe" in *" $w "*) return 1 ;; esac
   return 0
 }
+# exec / spawn / native / thread escapes
+nd='child_process|execSync|execFileSync|spawnSync|worker_threads|cluster|inspector|dlopen|process\.binding|vm\.|node:'
+# fs writers reachable through the whitelisted require("fs")
+nd="$nd"'|writeFile|appendFile|createWriteStream|writeSync|writev|unlink|rmdir|rmSync|\.rm[[:space:]]*\(|mkdir|mkdtemp|rename|copyFile|cpSync|truncate|chmod|chown|symlink|linkSync|\.link[[:space:]]*\(|utimes|openSync|\.open[[:space:]]*\(|\.write[[:space:]]*\('
+# network without a require: global fetch is the exfil channel that matters most
+nd="$nd"'|fetch[[:space:]]*\(|XMLHttpRequest|WebSocket|navigator|Deno|Bun\.'
+# dynamic evaluation and the classic constructor/prototype escapes
+nd="$nd"'|eval[[:space:]]*\(|new[[:space:]]+Function|Function[[:space:]]*\(|constructor|__proto__|globalThis|global\[|Reflect|Proxy|WebAssembly|atob|import[[:space:]]*\(|require[[:space:]]*\.|module[[:space:]]*\.|exports'
+# process.* at all: env is a secret channel, and exit/binding/dlopen live there.
+# Whitespace-tolerant because `flat` has turned the script's newlines into spaces,
+# so `process\n.cwd()` arrives here as `process .cwd()`.
+nd="$nd"'|process[[:space:]]*[.[]'
+# Judges the inline node scripts that curl feeds. Returns 0 (= risky, ask) unless
+# every one is a single-quoted `node -e '...'` whose own text is clean. Reading
+# the pipe needs `process.stdin`, so stdin, stdout.write, exit and argv are
+# erased first; every other process.* (env above all) still counts. Only ever
+# turns an ask into a deferral, never into an allow. Added 2026-12-31: an audit
+# found 16 of 36 asks were `curl api | node -e '<JSON.parse of stdin>'`.
+node_script_risky() {
+  local rest="$cmd" all="" left="" one re req ok pats
+  re="(^|[^[:alnum:]_./-])(node|nodejs)[[:space:]]+(-e|-p|--eval|--print)[[:space:]]+'([^']*)'"
+  while [[ $rest =~ $re ]]; do
+    one=${BASH_REMATCH[0]}
+    all="$all ${BASH_REMATCH[4]}"
+    left="$left${rest%%"$one"*} "
+    rest=${rest#*"$one"}
+  done
+  left="$left$rest"
+  [ -z "$all" ] && return 0
+  # With the scripts cut out, any other interpreter behind a pipe is a risk:
+  # `curl x | node -e 'a;b' | sh`. Section 4a cannot see that one, because the
+  # script's own `;` splits its pipeline.
+  pats=$(printf '%s' "$interp" | sed -E 's/^ +| +$//g; s/ +/|/g; s/\./\\./g')
+  printf '%s' "$left" | tr '\n' ' ' | grep -Eq "\|[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*($pats)([^[:alnum:]_.-]|$)" && return 0
+  printf '%s' "$left" | tr '\n' ' ' | grep -Eq '(^|[^[:alnum:]_./-])(node|nodejs)[[:space:]]+(-[^|;&]*)?(-e|-p|--eval|--print)([[:space:]]|=)|\|[[:space:]]*(node|nodejs)([[:space:]]|$)' && return 0
+  all=$(printf '%s' "$all" | tr '\n' ' ' | sed -E 's/process\.(stdin|stdout\.write|exit|argv)([^[:alnum:]_])/ \2/g')
+  req=$(printf '%s' "$all" | grep -oE 'require[[:space:]]*\(' | wc -l | tr -d ' ')
+  ok=$(printf '%s' "$all" | grep -oE "require[[:space:]]*\([[:space:]]*\"(fs|path|url|querystring|util|buffer|crypto|string_decoder|zlib)\"[[:space:]]*\)" | wc -l | tr -d ' ')
+  [ "$req" -ne "$ok" ] && return 0
+  printf '%s' "$all" | grep -Eq "$nd" && return 0
+  return 1
+}
 # Textual risk scan for commands the lexer cannot follow (heredocs, $'..',
 # $((..)), backticks). Structure is unknown there, so the hook can never vouch
 # (soft), but it should still ASK when the raw text shows a clear risk: fetched
@@ -94,7 +136,10 @@ rawrisk() {
   # ;|&. Flag scans run on these only; run on the whole text, `tr -d`, `grep -c`
   # and `sed -E` in the surrounding script read as curl data/cookie/cert flags.
   cspans=$(printf '%s' "$cmd" | grep -oE '(^|[[:space:];&|(])(curl|wget)([[:space:]][^|;&]*)?')
-  printf '%s' "$cmd" | grep -Eq "(curl|wget)[^|;&]*\|[[:space:]]*($ipat)([^[:alnum:]_.-]|$)" && emit ask "$ASK_EXEC"
+  if printf '%s' "$cmd" | grep -Eq "(curl|wget)[^|;&]*\|[[:space:]]*($ipat)([^[:alnum:]_.-]|$)"; then
+    # A clean `node -e '...'` reader defers; everything else asks.
+    node_script_risky && emit ask "$ASK_EXEC"
+  fi
   # xargs after a curl pipe is judged by the command it runs.
   while IFS= read -r xs; do
     [ -n "$xs" ] && xargs_risky "$xs" && emit ask "$ASK_EXEC"
@@ -104,7 +149,7 @@ rawrisk() {
   # before the scan. The curl|interp check above already ran, so erasing
   # `echo "label $(curl` cannot hide a `| sh` inside the body.
   subs_risky=$(printf '%s' "$cmd" \
-    | sed -E 's/[A-Za-z_][A-Za-z0-9_]*=\$\((curl|wget)/ /g; s/(echo|printf|test|\[\[?)[[:space:]]+[^;|&$]*\$\((curl|wget)/ /g')
+    | sed -E 's/[A-Za-z_][A-Za-z0-9_]*=\$\((curl|wget)/ /g; s/(echo|printf|test|\[\[?)[[:space:]]+([^;|&$]|\$[A-Za-z0-9_]+)*\$\((curl|wget)/ /g')
   printf '%s' "$subs_risky" | grep -Eq '\$\([[:space:]]*(curl|wget)([[:space:]]|$)|`[[:space:]]*(curl|wget)([[:space:]]|$)' && emit ask "$ASK_EXEC"
   printf '%s' "$cspans" | grep -Eq '(^|[[:space:]])(--data[a-z-]*|--form[a-z-]*|--json|--upload-file|--user|--oauth2-bearer|--netrc[a-z-]*|--aws-sigv4|--cert|--key|--cookie|--cookie-jar|--proxy|--preproxy|--connect-to|--resolve|--config|--variable|--expand-[a-z-]+)([[:space:]]|=|$)' && emit ask "$ASK_OUT"
   printf '%s' "$cspans" | grep -Eq '(^|[[:space:]])-[A-Za-z]*[dFuTKbcEx]([A-Za-z]*)?([[:space:]]|$)' && emit ask "$ASK_OUT"
@@ -371,7 +416,13 @@ fi
 # through a hook `allow` that overrides deny-secret-access. Re-run that hook's own
 # scan here, where this hook is the one granting the exemption. Unconditional, not
 # gated on tmpwrite: printing a key is the same disclosure as writing one.
-printf '%s' "$cmd" | grep -Eq "$secret" && emit ask "$ASK_SECRET"
+if printf '%s' "$cmd" | grep -Eq "$secret"; then
+  # A jq program's `.key` field and code's `process.env.NAME` look like secret
+  # files. Ask only if a match survives without them; otherwise defer.
+  printf '%s' "$cmd" | tr '\n' ' ' | sed -E "s/(^|[[:space:]|;&(])jq([[:space:]]+-[A-Za-z]+)*[[:space:]]+'[^']*'/ jq /g; s/process\.env(\.[A-Za-z0-9_]+)?/ /g" \
+    | grep -Eq "$secret" && emit ask "$ASK_SECRET"
+  soft
+fi
 
 # (4) companion allowlist: every command-position program must be curl/wget, a
 # read-only tool, GITRO, or one of the vetted readers handled case-by-case.
@@ -614,7 +665,7 @@ if [ "$saw_node" -eq 1 ]; then
   # Flattened to one line so every pattern below can span the script's newlines;
   # `eval\n(x)` and `require(\n"child_process")` must not read as harmless.
   flat=$(printf '%s' "$cmd" | tr '\n' ' ')
-  printf '%s' "$flat" | grep -q '`' && emit ask "$ASK_EXEC"   # template literals rebuild blocked names, and the section-1 check cannot see inside a quoted script
+  printf '%s' "$flat" | grep -q '`' && { node_script_risky && emit ask "$ASK_EXEC"; soft; }   # template literals rebuild blocked names, and the section-1 check cannot see inside a quoted script
   tot_req=$(printf '%s' "$flat" | grep -oE 'require[[:space:]]*\(' | wc -l | tr -d ' ')
   # The optional backslash accepts the escaped form a double-quoted shell argument
   # produces: node -e "...require(\"fs\")..." reaches this scan with the backslashes
@@ -623,20 +674,8 @@ if [ "$saw_node" -eq 1 ]; then
   # A script that fails the scan is a clear risk only when curl FEEDS it (pipe or
   # written file, recorded in 4a); otherwise it is just not vouched: defer. The
   # secret-path check below stays a hard ask either way.
-  node_fail() { [ "$node_fed" -eq 1 ] && emit ask "$ASK_EXEC"; soft; }
+  node_fail() { [ "$node_fed" -eq 1 ] && node_script_risky && emit ask "$ASK_EXEC"; soft; }
   [ "$tot_req" -ne "$ok_req" ] && node_fail
-  # exec / spawn / native / thread escapes
-  nd='child_process|execSync|execFileSync|spawnSync|worker_threads|cluster|inspector|dlopen|process\.binding|vm\.|node:'
-  # fs writers reachable through the whitelisted require("fs")
-  nd="$nd"'|writeFile|appendFile|createWriteStream|writeSync|writev|unlink|rmdir|rmSync|\.rm[[:space:]]*\(|mkdir|mkdtemp|rename|copyFile|cpSync|truncate|chmod|chown|symlink|linkSync|\.link[[:space:]]*\(|utimes|openSync|\.open[[:space:]]*\(|\.write[[:space:]]*\('
-  # network without a require: global fetch is the exfil channel that matters most
-  nd="$nd"'|fetch[[:space:]]*\(|XMLHttpRequest|WebSocket|navigator|Deno|Bun\.'
-  # dynamic evaluation and the classic constructor/prototype escapes
-  nd="$nd"'|eval[[:space:]]*\(|new[[:space:]]+Function|Function[[:space:]]*\(|constructor|__proto__|globalThis|global\[|Reflect|Proxy|WebAssembly|atob|import[[:space:]]*\(|require[[:space:]]*\.|module[[:space:]]*\.|exports'
-  # process.* at all: env is a secret channel, and exit/binding/dlopen live there.
-  # Whitespace-tolerant because `flat` has turned the script's newlines into spaces,
-  # so `process\n.cwd()` arrives here as `process .cwd()`.
-  nd="$nd"'|process[[:space:]]*[.[]'
   printf '%s' "$flat" | grep -Eq "$nd" && node_fail
   printf '%s' "$flat" | grep -Eq "$secret" && emit ask "$ASK_SECRET"
 fi
@@ -738,6 +777,9 @@ printf '%s' "$cmd" | grep -Eq '(^|[;&|(]|(^|[[:space:]])(do|then|else|if|elif|wh
 [ "$argsubs" -ne 0 ] && emit ask "$ASK_OUT"                                   # a substituted value INSIDE a remote request carries local data out
 printf '%s' "$nosq" | grep -q '\$' && soft                                          # other expansion: cannot vouch, defer
 printf '%s' "$nosq" | grep -Eiq '\$\{?[A-Za-z0-9_]*(token|secret|passw|key|auth|cred|session|cookie|private|bearer|jwt|signature)' && emit ask "$ASK_OUT"   # secret-named env value sent out
+if [ "$(printf '%s' "$cmd" | grep -oE '(^|[^[:alnum:]_./-])(curl|wget)[[:space:]]' | wc -l)" -eq 1 ] && printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])(-[sSLfkgG]*G[sSLfkgG]*|--get)([[:space:]]|$)' && ! printf '%s' "$cmd" | grep -q '@'; then
+  cnoq=$(printf '%s' "$cnoq" | sed -E 's/(^|[[:space:]])--data-urlencode([[:space:]]|=|$)/ /g'); soft   # one curl, -G, no @file: a query string, so defer
+fi
 printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])(--data|--data-ascii|--data-binary|--data-raw|--data-urlencode|--form|--form-string|--form-escape|--json|--upload-file)([[:space:]]|=|$)' && emit ask "$ASK_OUT"
 printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])(--user|--oauth2-bearer|--netrc|--netrc-file|--netrc-optional|--aws-sigv4|--cert|--key|--cookie|--cookie-jar)([[:space:]]|=|$)' && emit ask "$ASK_OUT"
 printf '%s' "$cnoq" | grep -Eq '(^|[[:space:]])(--proxy|--preproxy|--connect-to|--resolve|--interface|--unix-socket|--abstract-unix-socket|--doh-url)([[:space:]]|=|$)' && emit ask "$ASK_OUT"   # rerouting a "read-only" probe

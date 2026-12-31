@@ -227,7 +227,10 @@ overrides a hook's `allow`). This hook is their sole authority:
 - **no opinion** for everything else it can't vouch for — local file writes, `wget`
   downloads, a remote POST/DELETE without a body, `curl "$URL"`, unknown companions like
   `curl … && npm test`, an interpreter that merely shares the line
-  (`node dev-server & sleep 4; curl localhost/…`), a heredoc the lexer can't follow.
+  (`node dev-server & sleep 4; curl localhost/…`), a heredoc the lexer can't follow,
+  a single-quoted `node -e '…'` that only reads the piped response
+  (`process.stdin.on("data", …)` then `JSON.parse`), and a `curl -G --data-urlencode`
+  query string with no `@file`.
   Claude Code's normal flow decides: the auto-mode classifier, or a regular prompt in
   default mode. These used to **ask**, but a hook `ask` vetoes the classifier, so
   routine work prompted every time: a 60-day transcript audit (2026-11-08) found 73
@@ -480,7 +483,7 @@ Every PreToolUse hook has a regression suite in `tests/`, run with
 
 ```sh
 brew install bats-core        # or: npm i -g bats
-bats tests/                   # all hooks, ~255 cases
+bats tests/                   # all hooks, ~261 cases
 bats tests/git-flag-guard.bats
 ```
 
